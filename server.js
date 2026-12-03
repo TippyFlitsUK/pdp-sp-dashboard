@@ -1229,6 +1229,32 @@ async function warmCaches() {
 startLivenessProbes()
 warmCaches()
 setInterval(warmCaches, WARM_INTERVAL)
+
+const LARGE_SP_DATA_SETS = 2000
+const LARGE_PROVING_INTERVAL = 20 * 60 * 1000
+let largeProvingRunning = false
+async function warmLargeProving() {
+  if (largeProvingRunning) return
+  largeProvingRunning = true
+  try {
+    for (const network of WARM_NETWORKS) {
+      const overview = cache.get(`network:overview:${network}`) || []
+      for (const row of overview) {
+        if (!row.pdp || row.pdp.proofSets < LARGE_SP_DATA_SETS) continue
+        const sp = await getSP(row.id, network)
+        if (!sp) continue
+        const start = Date.now()
+        await refreshProving(`sp:${sp.id}:proving:${network}`, network, sp)
+          .then(() => console.log(`warm proving sp ${sp.id} ${network}: ok (${Date.now() - start}ms)`))
+          .catch(() => {})
+      }
+    }
+  } finally {
+    largeProvingRunning = false
+  }
+}
+setTimeout(warmLargeProving, 90 * 1000)
+setInterval(warmLargeProving, LARGE_PROVING_INTERVAL)
 app.listen(PORT, "127.0.0.1", () => {
   console.log(`PDP SP Dashboard running on http://0.0.0.0:${PORT}`)
 })
