@@ -253,7 +253,7 @@ async function loadProving(sp) {
     if (latestWeek) {
       var wp = Number(latestWeek.totalProofs || 0)
       var wf = Number(latestWeek.totalFaultedPeriods || 0)
-      lastSuccess = wp > 0 ? (((wp - wf) / wp) * 100).toFixed(2) + "%" : "N/A"
+      lastSuccess = wp + wf > 0 ? ((wp / (wp + wf)) * 100).toFixed(2) + "%" : "N/A"
     }
 
     var html = summaryGrid([
