@@ -314,21 +314,41 @@ async function buildOverview(network) {
 // --- SP Detail Routes ---
 
 // GET /api/sp/:id/proving — provider summary + dataset list + weekly activity from foc-observer
+const provingStore = new Map()
+
+function refreshProving(key, network, sp) {
+  const entry = provingStore.get(key) || { value: null, ts: 0, pending: null }
+  if (entry.pending) return entry.pending
+  const start = Date.now()
+  entry.pending = pdp.getProvingDetail(network, sp.addresses)
+    .then(value => {
+      provingStore.set(key, { value, ts: Date.now(), pending: null })
+      return value
+    })
+    .catch(err => {
+      entry.pending = null
+      console.error(`sp/${sp.id}/proving ${network}: ${err.message} (${Date.now() - start}ms)${entry.value ? ", keeping previous result" : ""}`)
+      throw err
+    })
+  provingStore.set(key, entry)
+  return entry.pending
+}
+
 app.get("/api/sp/:id/proving", async (req, res) => {
   const network = parseNetwork(req)
   const sp = await getSP(req.params.id, network)
   if (!sp) return res.status(404).json({ error: "Unknown SP" })
 
-  const cacheKey = `sp:${sp.id}:proving:${network}`
-  const cached = getCached(req, cacheKey)
-  if (cached) return res.json(cached)
+  const key = `sp:${sp.id}:proving:${network}`
+  const entry = provingStore.get(key)
+  if (entry && entry.value && !shouldRefresh(req)) {
+    if (Date.now() - entry.ts > SUBGRAPH_TTL) refreshProving(key, network, sp).catch(() => {})
+    return res.json(entry.value)
+  }
 
   try {
-    const result = await pdp.getProvingDetail(network, sp.addresses)
-    cache.set(cacheKey, result, SUBGRAPH_TTL)
-    res.json(result)
+    res.json(await refreshProving(key, network, sp))
   } catch (err) {
-    console.error(`sp/${sp.id}/proving error:`, err.message)
     res.status(500).json({ error: err.message })
   }
 })
