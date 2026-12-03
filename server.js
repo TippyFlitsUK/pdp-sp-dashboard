@@ -192,9 +192,28 @@ async function buildOverview(network) {
       },
     }
   }
-
-  // filpayRails is already keyed by lowercase payee with subgraph-shaped totals.
-  const railsByPayee = filpayRails
+  const big = v => BigInt(String(v || "0").split(".")[0])
+  const pdpFor = addrs => {
+    const parts = addrs.map(a => providerMap[a]?.pdp).filter(Boolean)
+    if (parts.length === 0) return null
+    return {
+      proofSets: parts.reduce((n, p) => n + p.proofSets, 0),
+      roots: parts.reduce((n, p) => n + p.roots, 0),
+      dataSize: parts.reduce((n, p) => n + big(p.dataSize), 0n).toString(),
+      faultedPeriods: parts.reduce((n, p) => n + p.faultedPeriods, 0),
+      provingPeriods: parts.reduce((n, p) => n + p.provingPeriods, 0),
+      lastActivity: Math.max(...parts.map(p => p.lastActivity || 0)) || null,
+    }
+  }
+  const railsFor = (addrs, payee) => {
+    const parts = addrs.filter(a => filpayRails[a]).map(a => ({ ...filpayRails[a], current: a === lc(payee) }))
+    if (parts.length === 0) return undefined
+    return {
+      activeRails: parts.reduce((n, r) => n + (r.current ? r.activeRails : r.payingRails), 0),
+      totalRate: parts.reduce((n, r) => n + big(r.totalRate), 0n).toString(),
+      totalSettled: parts.reduce((n, r) => n + big(r.totalSettled), 0n).toString(),
+    }
+  }
 
   // Better Stack log counts by SP
   const bsByClient = {}
@@ -228,13 +247,13 @@ async function buildOverview(network) {
   const nowSec = Math.floor(Date.now() / 1000)
   const dormantCutoff = nowSec - DORMANT_DAYS * 86400
   const result = allSps.map(sp => {
-    const addr = lc(sp.address)
-    const pdp = providerMap[addr]?.pdp || null
-    const rails = railsByPayee[addr]
+    const pdp = pdpFor(sp.addresses)
+    const rails = railsFor(sp.addresses, sp.payee)
     const bs = sp.hasLogs ? bsByClient[sp.clientId] || null : null
     const version = versions[sp.id] || null
     const isDealbotTested = dealbotTested.has(String(sp.id))
-    const storedBytes = storedByAddr ? storedByAddr[addr] || "0" : null
+    const storedBytes = storedByAddr
+      ? sp.addresses.reduce((n, a) => n + big(storedByAddr[a]), 0n).toString() : null
     const headroomBytes = sp.capacityTiB != null && storedBytes != null
       ? (BigInt(sp.capacityTiB) * 1099511627776n - BigInt(storedBytes)).toString() : null
 
@@ -305,7 +324,7 @@ app.get("/api/sp/:id/proving", async (req, res) => {
   if (cached) return res.json(cached)
 
   try {
-    const result = await pdp.getProvingDetail(network, sp.address)
+    const result = await pdp.getProvingDetail(network, sp.addresses)
     cache.set(cacheKey, result, SUBGRAPH_TTL)
     res.json(result)
   } catch (err) {
@@ -327,7 +346,7 @@ app.get("/api/sp/:id/dataset/:setId", async (req, res) => {
   if (cached) return res.json(cached)
 
   try {
-    const pdpData = await pdp.getDatasetDetail(network, sp.address, setId)
+    const pdpData = await pdp.getDatasetDetail(network, sp.addresses, setId)
     if (!pdpData) return res.status(404).json({ error: "Dataset not found" })
 
     const result = { pdp: pdpData, fwss: null }
@@ -350,7 +369,7 @@ app.get("/api/sp/:id/revenue", async (req, res) => {
   if (cached) return res.json(cached)
 
   try {
-    const result = await filpay.getDailyRevenue(network, sp.address)
+    const result = await filpay.getDailyRevenue(network, sp.addresses)
     cache.set(cacheKey, result, SUBGRAPH_TTL)
     res.json(result)
   } catch (err) {
@@ -372,9 +391,9 @@ app.get("/api/sp/:id/economics", async (req, res) => {
   try {
     const addr = lc(sp.address)
     const [rails, earnings, account, walletBalances] = await Promise.all([
-      filpay.getSpRails(network, addr),
-      filpay.getSpEarnings(network, addr),
-      filpay.getAccount(network, addr),
+      filpay.getSpRails(network, sp.addresses, sp.payee),
+      filpay.getSpEarnings(network, sp.addresses),
+      filpay.getAccount(network, sp.payee),
       getWalletBalances(addr, network).catch(() => null),
     ])
 
@@ -415,7 +434,7 @@ app.get("/api/sp/:id/rail/:railId", async (req, res) => {
 
   try {
     const rail = await filpay.getRailDetail(network, railId)
-    if (!rail || lc(rail.payee?.id) !== lc(sp.address)) {
+    if (!rail || !sp.addresses.includes(lc(rail.payee?.id))) {
       return res.status(404).json({ error: "Rail not found" })
     }
     const result = { rail, dataset: null }
@@ -442,8 +461,8 @@ app.get("/api/sp/:id/activity", async (req, res) => {
   try {
     // PDP activity + rails — both from foc-observer
     const [activity, rails] = await Promise.all([
-      pdp.getSpActivity(network, sp.address, hours),
-      filpay.getSpRails(network, sp.address),
+      pdp.getSpActivity(network, sp.addresses, hours),
+      filpay.getSpRails(network, sp.addresses, sp.payee),
     ])
     const { dataSets, transactions: recentTxs, recentSizeBySet } = activity
     const recentSizeByDataset = recentSizeBySet  // Map<setId, BigInt>
@@ -1019,7 +1038,7 @@ app.get("/api/sp/:id/error-detail", async (req, res) => {
   // No caching — these are drill-down queries
   try {
     // Escape single quotes for ClickHouse
-    const escapedMsg = msg.replace(/'/g, "''")
+    const escapedMsg = String(msg).replace(/\\/g, "\\\\").replace(/'/g, "''")
     const sql = `
       SELECT
         dt,
